@@ -443,11 +443,12 @@ describe Lz4rip::BlockCodec, "with a dictionary" do
 
 
   it "size counts the dict copies, and the tables from the first compress" do
-    assert_equal 2 * @dict.bytesize, @codec.size
-    @codec.decompress(Lz4rip::BlockCodec.new(dict: @dict).compress(@dict * 3), decompressed_size: 3 * @dict.bytesize)
-    assert_equal 2 * @dict.bytesize, @codec.size
-    @codec.compress(@dict)
-    assert_equal 2 * Lz4rip.block_stream_size + 2 * @dict.bytesize, @codec.size
+    codec = Lz4rip::BlockCodec.new(dict: @dict, profile: :fast)
+    assert_equal 2 * @dict.bytesize, codec.size
+    codec.decompress(Lz4rip::BlockCodec.new(dict: @dict).compress(@dict * 3), decompressed_size: 3 * @dict.bytesize)
+    assert_equal 2 * @dict.bytesize, codec.size
+    codec.compress(@dict)
+    assert_equal 2 * Lz4rip.block_stream_size + 2 * @dict.bytesize, codec.size
   end
 end
 
@@ -535,7 +536,7 @@ describe Lz4rip::BlockCodec, "with the ratio profile" do
 
   it "round trips and a fast codec decodes it" do
     ratio = Lz4rip::BlockCodec.new(profile: :ratio)
-    fast  = Lz4rip::BlockCodec.new
+    fast  = Lz4rip::BlockCodec.new(profile: :fast)
     [0, 1, 100, 4096, 5000, 100_000].each do |n|
       pt = TEXT * (n / TEXT.bytesize + 1)
       pt = pt.byteslice(0, n)
@@ -548,7 +549,7 @@ describe Lz4rip::BlockCodec, "with the ratio profile" do
 
   it "compresses text smaller than the fast profile" do
     ratio = Lz4rip::BlockCodec.new(profile: :ratio).compress(TEXT)
-    fast  = Lz4rip::BlockCodec.new.compress(TEXT)
+    fast  = Lz4rip::BlockCodec.new(profile: :fast).compress(TEXT)
     assert_operator ratio.bytesize, :<, fast.bytesize
   end
 
@@ -556,7 +557,7 @@ describe Lz4rip::BlockCodec, "with the ratio profile" do
   it "takes a dictionary" do
     dict  = TEXT.byteslice(0, 2_000)
     ratio = Lz4rip::BlockCodec.new(dict: dict, profile: :ratio)
-    fast  = Lz4rip::BlockCodec.new(dict: dict)
+    fast  = Lz4rip::BlockCodec.new(dict: dict, profile: :fast)
     msg   = TEXT.byteslice(500, 600)
     ct    = ratio.compress(msg)
     assert_predicate ratio, :has_dict?
@@ -565,13 +566,15 @@ describe Lz4rip::BlockCodec, "with the ratio profile" do
   end
 
 
+  # The profile's state sits in a box of a few hundred bytes around its tables.
   it "size counts the tables as they are made" do
     codec = Lz4rip::BlockCodec.new(profile: :ratio)
     assert_equal 0, codec.size
     codec.compress(TEXT.byteslice(0, 1_000))
-    assert_equal 8 * 1024, codec.size
+    box = codec.size - 8 * 1024
+    assert_includes 0...512, box
     codec.compress(TEXT.byteslice(0, 5_000))
-    assert_equal 72 * 1024, codec.size
+    assert_equal 72 * 1024 + box, codec.size
   end
 
 
@@ -580,7 +583,48 @@ describe Lz4rip::BlockCodec, "with the ratio profile" do
     codec = Lz4rip::BlockCodec.new(dict: dict, profile: :ratio)
     assert_equal 2 * dict.bytesize, codec.size
     codec.compress(TEXT.byteslice(0, 1_000))
-    assert_equal 2 * dict.bytesize + 16 * 1024, codec.size
+    assert_includes 0...512, codec.size - (2 * dict.bytesize + 16 * 1024)
+  end
+
+
+  it "is the default" do
+    assert_equal Lz4rip::BlockCodec.new(profile: :ratio).compress(TEXT), Lz4rip::BlockCodec.new.compress(TEXT)
+    dict = TEXT.byteslice(0, 2_000)
+    msg  = TEXT.byteslice(500, 600)
+    assert_equal Lz4rip::BlockCodec.new(dict: dict, profile: :ratio).compress(msg),
+                 Lz4rip::BlockCodec.new(dict: dict).compress(msg)
+  end
+
+
+  it "frames use it" do
+    frame = Lz4rip::FrameCodec.new.compress(TEXT)
+    fast  = Lz4rip::BlockCodec.new(profile: :fast).compress(TEXT)
+    assert_operator frame.bytesize, :<, fast.bytesize
+    assert_equal TEXT, Lz4rip::FrameCodec.new.decompress(frame)
+  end
+end
+
+
+describe Lz4rip::BlockCodec, "with the standard profile" do
+  it "round trips with and without a dictionary, and any codec decodes it" do
+    dict = TEXT.byteslice(0, 2_000)
+    [nil, dict].each do |d|
+      standard = Lz4rip::BlockCodec.new(dict: d, profile: :standard)
+      other    = Lz4rip::BlockCodec.new(dict: d, profile: :fast)
+      [0, 1, 100, 4096, 5000, 100_000].each do |n|
+        pt = (TEXT * (n / TEXT.bytesize + 1)).byteslice(0, n)
+        ct = standard.compress(pt)
+        assert_equal pt, standard.decompress(ct, decompressed_size: n)
+        assert_equal pt, other.decompress(ct, decompressed_size: n)
+      end
+    end
+  end
+
+
+  it "compresses text no larger than the fast profile" do
+    standard = Lz4rip::BlockCodec.new(profile: :standard).compress(TEXT)
+    fast     = Lz4rip::BlockCodec.new(profile: :fast).compress(TEXT)
+    assert_operator standard.bytesize, :<=, fast.bytesize
   end
 end
 

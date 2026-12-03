@@ -6,10 +6,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
-use lz4::block::{
-    self, Decompressor, DictCompressor, DictTrainer, RatioCompressor, RatioDictCompressor,
-};
+use lz4::block::{self, Compressor, Decompressor, DictCompressor, DictTrainer};
 use lz4::frame::{BlockMode, FrameDecoder, FrameDecoderOptions, FrameEncoder, FrameInfo};
+use lz4::Profile;
 use rb_sys::{rb_data_type_struct__bindgen_ty_1, rb_data_type_t, size_t, VALUE};
 
 use crate::rb::{RbResult, RubyErr};
@@ -22,6 +21,22 @@ const GVL_COMPRESS_THRESHOLD: usize = 256 * 1024;
 /// compresses 256 KiB, or slower (Silesia text, binaries, x-ray).
 const GVL_RATIO_COMPRESS_THRESHOLD: usize = 128 * 1024;
 const GVL_FRAME_DECOMPRESS_THRESHOLD: usize = 256 * 1024;
+
+/// Frames compress with the ratio profile, as the WASM package does: Ruby
+/// spends more per message than the profile adds.
+const FRAME_PROFILE: Profile = Profile::Ratio;
+
+/// `BlockCodec` profiles by the index Ruby passes, in `Lz4rip::PROFILES` order.
+const PROFILES: [Profile; 3] = [Profile::Fast, Profile::Standard, Profile::Ratio];
+
+fn profile_from_index(index: usize) -> RbResult<Profile> {
+    PROFILES.get(index).copied().ok_or_else(|| {
+        RubyErr::new(
+            unsafe { rb_sys::rb_eArgError },
+            format!("unknown lz4 profile index {index}"),
+        )
+    })
+}
 
 static DECOMPRESS_ERROR: OnceLock<GlobalValue> = OnceLock::new();
 
@@ -40,6 +55,15 @@ fn decompress_error() -> VALUE {
 
 fn should_release_compress_gvl(input_len: usize) -> bool {
     input_len >= GVL_COMPRESS_THRESHOLD
+}
+
+/// Whether compressing `input_len` bytes with `profile` takes long enough to
+/// release the GVL for.
+fn should_release_profile_compress_gvl(profile: Profile, input_len: usize) -> bool {
+    match profile {
+        Profile::Ratio => input_len >= GVL_RATIO_COMPRESS_THRESHOLD,
+        _ => should_release_compress_gvl(input_len),
+    }
 }
 
 fn should_release_frame_decompress_gvl(input_len: usize) -> bool {
@@ -236,25 +260,22 @@ unsafe extern "C" fn lz4rip_block_stream_size(_module: VALUE) -> VALUE {
 /// A block codec's compressor state. The fast profile without a dictionary
 /// keeps none: it compresses with `block::compress`.
 enum BlockCompressor {
-    Dict(DictCompressor),
-    Ratio(RatioCompressor),
-    RatioDict(RatioDictCompressor),
+    Plain(Compressor),
+    Dict(Box<DictCompressor>),
 }
 
 impl BlockCompressor {
     fn compress(&mut self, input: &[u8]) -> Vec<u8> {
         match self {
+            Self::Plain(comp) => comp.compress(input),
             Self::Dict(comp) => comp.compress(input),
-            Self::Ratio(comp) => comp.compress(input),
-            Self::RatioDict(comp) => comp.compress(input),
         }
     }
 
     fn heap_size(&self) -> usize {
         match self {
+            Self::Plain(comp) => comp.heap_size(),
             Self::Dict(comp) => comp.heap_size(),
-            Self::Ratio(comp) => comp.heap_size(),
-            Self::RatioDict(comp) => comp.heap_size(),
         }
     }
 }
@@ -264,18 +285,19 @@ impl BlockCompressor {
 enum CompressorSlot {
     /// The dictionary to make it with, if any.
     Unmade(Option<Vec<u8>>),
-    Made(Box<BlockCompressor>),
+    Made(BlockCompressor),
 }
 
 impl CompressorSlot {
-    fn get(&mut self, ratio: bool) -> &mut BlockCompressor {
+    fn get(&mut self, profile: Profile) -> &mut BlockCompressor {
         if let Self::Unmade(dict) = self {
-            let compressor = match (dict.take(), ratio) {
-                (None, _) => BlockCompressor::Ratio(RatioCompressor::new()),
-                (Some(bytes), false) => BlockCompressor::Dict(DictCompressor::new(&bytes)),
-                (Some(bytes), true) => BlockCompressor::RatioDict(RatioDictCompressor::new(&bytes)),
+            let compressor = match dict.take() {
+                None => BlockCompressor::Plain(Compressor::with_profile(profile)),
+                Some(bytes) => {
+                    BlockCompressor::Dict(Box::new(DictCompressor::with_profile(&bytes, profile)))
+                }
             };
-            *self = Self::Made(Box::new(compressor));
+            *self = Self::Made(compressor);
         }
         match self {
             Self::Made(compressor) => compressor,
@@ -296,8 +318,8 @@ struct BlockCodec {
     /// with `block::compress`.
     compressor: Option<Mutex<CompressorSlot>>,
     decompressor: Option<Mutex<Decompressor>>,
-    /// The ratio profile, which releases the GVL from a smaller input.
-    ratio: bool,
+    /// The compression profile. Ratio releases the GVL from a smaller input.
+    profile: Profile,
     /// The compressor's heap bytes, kept up to date by `compress` so `#size`
     /// never waits on a compression that released the GVL.
     compressor_heap: AtomicUsize,
@@ -309,25 +331,22 @@ impl BlockCodec {
     /// Whether compressing `input_len` bytes takes long enough to release
     /// the GVL for.
     fn should_release_compress_gvl(&self, input_len: usize) -> bool {
-        if self.ratio {
-            input_len >= GVL_RATIO_COMPRESS_THRESHOLD
-        } else {
-            should_release_compress_gvl(input_len)
-        }
+        should_release_profile_compress_gvl(self.profile, input_len)
     }
 }
 
-fn block_codec_new_impl(class: VALUE, rb_dict: VALUE, rb_ratio: VALUE) -> RbResult<VALUE> {
-    let ratio = rb_ratio == rb::qtrue();
+fn block_codec_new_impl(class: VALUE, rb_dict: VALUE, rb_profile: VALUE) -> RbResult<VALUE> {
+    let profile = profile_from_index(rb::value_to_usize(rb_profile)?)?;
     let dict = rb::value_to_option_bytes(rb_dict)?;
     let decompressor = dict.as_deref().map(Decompressor::with_dict);
-    let compressor = (dict.is_some() || ratio).then_some(CompressorSlot::Unmade(dict));
+    let compressor =
+        (dict.is_some() || profile != Profile::Fast).then_some(CompressorSlot::Unmade(dict));
     let codec = BlockCodec {
         compressor_heap: AtomicUsize::new(compressor.as_ref().map_or(0, CompressorSlot::heap_size)),
         decompressor_heap: decompressor.as_ref().map_or(0, Decompressor::heap_size),
         compressor: compressor.map(Mutex::new),
         decompressor: decompressor.map(Mutex::new),
-        ratio,
+        profile,
     };
 
     unsafe { rb::wrap_typed_data(class, Box::new(codec), block_codec_data_type()) }
@@ -357,7 +376,7 @@ fn block_codec_compress_impl(rb_self: VALUE, rb_input: VALUE) -> RbResult<VALUE>
             "BlockCodec compressor",
             &mut input,
             |slot, input| {
-                let out = slot.get(rb_self.ratio).compress(input);
+                let out = slot.get(rb_self.profile).compress(input);
                 // The first call makes the compressor, and a ratio one makes
                 // its larger tables on first use.
                 rb_self
@@ -411,8 +430,8 @@ fn block_codec_decompress_impl(
     }
 }
 
-unsafe extern "C" fn block_codec_new(class: VALUE, rb_dict: VALUE, rb_ratio: VALUE) -> VALUE {
-    rb::wrap(|| block_codec_new_impl(class, rb_dict, rb_ratio))
+unsafe extern "C" fn block_codec_new(class: VALUE, rb_dict: VALUE, rb_profile: VALUE) -> VALUE {
+    rb::wrap(|| block_codec_new_impl(class, rb_dict, rb_profile))
 }
 
 unsafe extern "C" fn block_codec_size(rb_self: VALUE) -> VALUE {
@@ -463,7 +482,7 @@ fn frame_codec_new_impl(class: VALUE, rb_dict: VALUE, id: VALUE) -> RbResult<VAL
 fn frame_codec_compress_impl(rb_self: VALUE, rb_input: VALUE) -> RbResult<VALUE> {
     let rb_self = unsafe { frame_codec_ref(rb_self)? };
     let mut input = rb::input_bytes(rb_input)?;
-    let release_gvl = should_release_compress_gvl(input.len());
+    let release_gvl = should_release_profile_compress_gvl(FRAME_PROFILE, input.len());
     input.freeze_for_without_gvl(release_gvl)?;
 
     let out = rb::maybe_without_gvl(release_gvl, || compress_frame(rb_self, input.as_slice()))?
@@ -477,12 +496,13 @@ fn compress_frame(rb_self: &FrameCodec, input: &[u8]) -> Result<Vec<u8>, String>
     let mut enc = match &rb_self.dict {
         None => {
             let info = FrameInfo::new().block_mode(BlockMode::Linked);
-            FrameEncoder::with_frame_info(info, buf)
+            FrameEncoder::with_frame_info(info, buf).profile(FRAME_PROFILE)
         }
         Some(d) => {
             let info = FrameInfo::new().block_mode(BlockMode::Linked);
             FrameEncoder::with_dictionary(buf, &d.bytes, d.id, Some(info))
                 .map_err(|e| format!("lz4 frame compress failed: {e}"))?
+                .profile(FRAME_PROFILE)
         }
     };
 
