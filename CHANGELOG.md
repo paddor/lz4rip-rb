@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+- Update the `lz4rip` crate dependency to 0.12.14.
+- `BlockCodec` and `FrameCodec` compress with the `:ratio` profile by
+  default, as the WASM package does: Ruby spends more per message than the
+  profile adds. `BlockCodec.new(profile: :fast)` keeps the old behavior.
+  `FrameCodec` takes no profile yet.
+- `BlockCodec.new(profile: :standard)` compresses to about C lz4's output
+  size, faster than `:ratio`.
+- `BlockCodec#size` with the `:ratio` or `:standard` profile includes the few
+  hundred bytes of state lz4rip keeps beside the tables.
+
 ## [0.3.0] - 2026-11-26
 
 - Update the `lz4rip` crate dependency to 0.12.9, for the ratio profile with

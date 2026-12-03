@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "lz4rip"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "lz4rip 0.12.14",
  "rb-sys",
