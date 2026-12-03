@@ -3,7 +3,7 @@
 require_relative "dictionary"
 
 module Lz4rip
-  # LZ4 frame-format codec.
+  # LZ4 frame-format codec. It compresses with lz4rip's ratio profile.
   #
   # `FrameCodec` is Ractor-shareable.
   #
@@ -46,6 +46,8 @@ module Lz4rip
   # @!method size
   #   @return [Integer] dictionary size in bytes
   class FrameCodec
+    # TODO: take a `profile:` keyword, as BlockCodec does. Frames use the
+    # ratio profile (FRAME_PROFILE in ext/lz4rip/src/lib.rs) until then.
     def self.new(dict: nil)
       case dict
       when nil
