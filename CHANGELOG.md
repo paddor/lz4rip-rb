@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Drop the unused `rb-sys` build dependency, which cargo 1.100 warns
+  about.
+
 ## [0.4.0] - 2026-12-03
 
 - Update the `lz4rip` crate dependency to 0.12.14.
