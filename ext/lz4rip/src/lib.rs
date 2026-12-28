@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock, TryLockError};
 use lz4::block::{self, Compressor, Decompressor, DictCompressor, DictTrainer};
 use lz4::frame::{BlockMode, FrameDecoder, FrameDecoderOptions, FrameEncoder, FrameInfo};
 use lz4::Profile;
-use rb_sys::{rb_data_type_struct__bindgen_ty_1, rb_data_type_t, size_t, VALUE};
+use rb_sys::{rb_data_type_t, size_t, VALUE};
 
 use crate::rb::{RbResult, RubyErr};
 
@@ -136,51 +136,30 @@ fn dict_trainer_data_type() -> *const rb_data_type_t {
 }
 
 fn make_block_codec_data_type() -> rb_data_type_t {
-    rb_data_type_t {
-        wrap_struct_name: c"lz4rip_block_codec".as_ptr(),
-        function: rb_data_type_struct__bindgen_ty_1 {
-            dmark: None,
-            dfree: Some(block_codec_free),
-            dsize: Some(block_codec_native_size),
-            dcompact: None,
-            reserved: [std::ptr::null_mut(); 1],
-        },
-        parent: std::ptr::null(),
-        data: std::ptr::null_mut(),
-        flags: 1,
-    }
+    rb::data_type(
+        c"lz4rip_block_codec".as_ptr(),
+        block_codec_free,
+        block_codec_native_size,
+        1,
+    )
 }
 
 fn make_frame_codec_data_type() -> rb_data_type_t {
-    rb_data_type_t {
-        wrap_struct_name: c"lz4rip_frame_codec".as_ptr(),
-        function: rb_data_type_struct__bindgen_ty_1 {
-            dmark: None,
-            dfree: Some(frame_codec_free),
-            dsize: Some(frame_codec_native_size),
-            dcompact: None,
-            reserved: [std::ptr::null_mut(); 1],
-        },
-        parent: std::ptr::null(),
-        data: std::ptr::null_mut(),
-        flags: rb::frozen_shareable_flags(),
-    }
+    rb::data_type(
+        c"lz4rip_frame_codec".as_ptr(),
+        frame_codec_free,
+        frame_codec_native_size,
+        rb::frozen_shareable_flags(),
+    )
 }
 
 fn make_dict_trainer_data_type() -> rb_data_type_t {
-    rb_data_type_t {
-        wrap_struct_name: c"lz4rip_dict_trainer".as_ptr(),
-        function: rb_data_type_struct__bindgen_ty_1 {
-            dmark: None,
-            dfree: Some(dict_trainer_free),
-            dsize: Some(dict_trainer_native_size),
-            dcompact: None,
-            reserved: [std::ptr::null_mut(); 1],
-        },
-        parent: std::ptr::null(),
-        data: std::ptr::null_mut(),
-        flags: 1,
-    }
+    rb::data_type(
+        c"lz4rip_dict_trainer".as_ptr(),
+        dict_trainer_free,
+        dict_trainer_native_size,
+        1,
+    )
 }
 
 unsafe extern "C" fn block_codec_free(ptr: *mut c_void) {
