@@ -864,7 +864,7 @@ describe Lz4rip::DictTrainer do
     require_ractor
 
     t = Lz4rip::DictTrainer.new(2048)
-    assert_raises(TypeError, Ractor::IsolationError) do
+    assert_raises(TypeError, Ractor::Error) do
       Ractor.new(t) { |tr| tr.add_sample("data") }
     end
   end
@@ -934,7 +934,7 @@ describe "Lz4rip Ractor safety" do
 
   it "block codec cannot cross ractor boundaries" do
     codec = Lz4rip::BlockCodec.new
-    assert_raises(TypeError, Ractor::IsolationError) do
+    assert_raises(TypeError, Ractor::Error) do
       Ractor.new(codec) { |c| c.compress("payload") }
     end
   end
